@@ -1,162 +1,112 @@
-// صافي — Edge Function للتسجيل التلقائي (§4.1 من الخطة التقنية)
-// يستقبل رسالة بنك من iOS Shortcut، يحلّلها، ويكتبها في expenses/income.
-// المصادقة: توكن جهاز ضيّق الصلاحية (لا JWT الجلسة) — لذلك verify_jwt=false
-// والدالة تنفّذ مصادقتها بنفسها. النص غير المالي لا يغادر إلى الموديل إطلاقًا.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
+import { phoneDay } from "./day.ts"
+import { messageId } from "./duplicates.ts"
+import { isOtp, looksFinancial, normalize } from "./gate.ts"
+import { sha256Hex } from "./hash.ts"
+import { askModel, readTransaction } from "./model.ts"
+import { json, logProblem, refuse } from "./reply.ts"
+import { type Db, saveExpense, saveIncome } from "./save.ts"
+import { readSummary } from "./summary.ts"
 
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? ""
 const SB_URL = Deno.env.get("SUPABASE_URL")!
 const SB_SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-const MODEL = "claude-haiku-4-5"
-const CONFIDENCE_GATE = 0.8
+const MAX_LENGTH = 1200
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-// ── §4.1 Normalize: أرقام هندية/فارسية → لاتينية، تشكيل، فواصل عربية ──
-const AR_DIGITS: Record<string, string> = {
-  "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
-  "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4", "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
-  "٫": ".", "٬": ",",
+// نصوص البنك مشفّرة في القاعدة، فلا تُكتب واضحة في السجل: شكلها يكفي للتشخيص ("aaa 99.99 aaaa")
+const shapeOf = (text: string) => text.slice(0, 120).replace(/\p{L}/gu, "a").replace(/\p{N}/gu, "9")
+/** اسم قصير بلا فراغات يُكتب كما هو، وما عداه قد يكون نص رسالة وُضع في غير خانته */
+const labelOf = (name: string) => (/^[a-z_-]{1,30}$/i.test(name) ? name : shapeOf(name))
+
+const readToken = (req: Request): string => {
+  const auth = req.headers.get("authorization") ?? ""
+  return (auth.toLowerCase().startsWith("bearer ") ? auth.slice(7) : req.headers.get("x-safi-token") ?? "").trim()
 }
-const normalize = (s: string): string =>
-  s.replace(/[٠-٩۰-۹٫٬]/g, (c) => AR_DIGITS[c] ?? c)
-    .replace(/[ً-ٰٟ]/g, "")
-    .replace(/ـ/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
 
-// ── فحص رخيص: هل يشبه معاملة؟ (النص غير المالي لا يغادر الجهاز) ──
-// تصحيح ثغرة الـspec: حدود حروف حقيقية كي لا يطابق رمز عملة داخل كلمة («موعـدك»).
-const MONEY_WORDS = /(خصم|شراء|سحب|حوالة|تحويل|دفع|مشتريات|بطاقة|رصيدك|POS|debit|purchase|payment|transfer|withdraw)/iu
-const CURRENCY_CODES = /\b(QAR|SAR|JOD|AED|EGP|KWD|BHD|OMR|USD|EUR)\b/iu
-const CURRENCY_AR = /(?<!\p{L})(?:ر\.?\s?ق|ر\.?\s?س|ر\.?\s?ع|د\.?\s?أ|د\.?\s?إ|د\.?\s?ك|د\.?\s?ب|ج\.?\s?م)(?!\p{L})/u
-const looksFinancial = (t: string): boolean =>
-  /\d/.test(t) && (MONEY_WORDS.test(t) || CURRENCY_CODES.test(t) || CURRENCY_AR.test(t))
+/** null = توكن غير معروف. أما عطل القراءة فيُرمى، حتى لا يُقال لصاحب توكن سليم إنه غير صالح. */
+async function findUser(sb: Db, token: string): Promise<string | null> {
+  const { data, error } = await sb.from("device_tokens").select("id, user_id")
+    .eq("token_hash", await sha256Hex(token)).is("revoked_at", null).maybeSingle()
+  if (error) throw error
+  if (!data) return null
+  sb.from("device_tokens").update({ last_used_at: new Date().toISOString() }).eq("id", data.id).then(() => {})
+  return data.user_id
+}
 
-// ── رفض OTP فورًا، قبل أي نداء للموديل (3-D Secure فخّ) ──
-const isOtp = (t: string): boolean =>
-  /\b(otp)\b|one[-\s]?time\s*(password|code|pin)|verification\s*code|security\s*code|do\s*not\s*share|رمز\s*(التحقق|التأكيد|الأمان|الدخول|السري|المرور|لمرة)|كود\s*(التحقق|التأكيد)|كلمة\s*(المرور|السر)|لا\s*(تشارك|تفصح|تعطي)/iu.test(t)
+/** أول سبب يمنع إرسال النص إلى الموديل، أو null. */
+function gateProblem(rawText: string): Response | null {
+  if (!rawText.trim()) return refuse("✗ وصلت الرسالة فارغة — الأتمتة ما مرّرت النص", "empty")
+  const text = normalize(rawText)
+  if (Math.max(rawText.length, text.length) > MAX_LENGTH) return refuse("✗ نص طويل جدًا", "too_long")
+  if (!looksFinancial(text)) return refuse("✗ مش معاملة", "not_financial")
+  if (isOtp(rawText)) return refuse("✗ مش معاملة (رمز تحقق)", "otp")
+  return null
+}
 
-const SYSTEM_PROMPT = `أنت محلل رسائل بنكية. أعد JSON فقط بلا أي نص آخر، بالمخطط:
-{"is_transaction":bool,"amount":number,"currency":"ISO4217","merchant":string,
-"type":"expense"|"income","category":string,"occurred_at":string|null,"confidence":number}
-التصنيفات المسموحة: طعام، مواصلات، اشتراكات، أدوات عمل، فواتير، تسوق، صحة، ترفيه، سكن، أخرى.
-رسالة OTP أو إعلان أو استعلام رصيد => {"is_transaction":false}.
-كن متحفظًا بالثقة: إن لم يتضح المبلغ أو العملة بيقين، أنزل confidence تحت 0.8.`
-
-function extractJson(raw: string): any {
-  const cleaned = raw.replace(/```json/gi, "").replace(/```/g, "").trim()
-  try { return JSON.parse(cleaned) } catch {
-    const m = cleaned.match(/\{[\s\S]*\}/)
-    if (m) return JSON.parse(m[0])
-    throw new Error("invalid_json")
+/** GET: أرقام الودجيت */
+async function answerWidget(sb: Db, userId: string, req: Request): Promise<Response> {
+  try {
+    const today = phoneDay(new URL(req.url).searchParams.get("today"))
+    return json({ ok: true, ...(await readSummary(sb, userId, today)) })
+  } catch (e) {
+    logProblem("SUMMARY", e)
+    return refuse("⚠️ ما قدرنا نقرأ الأرقام", "db_error", 500)
   }
 }
 
-async function haikuParse(text: string): Promise<any> {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model: MODEL, max_tokens: 300, system: SYSTEM_PROMPT, messages: [{ role: "user", content: text }] }),
-  })
-  if (!res.ok) throw new Error(`anthropic_${res.status}`)
-  const data = await res.json()
-  return extractJson(data.content?.[0]?.text ?? "")
+/** PATCH: عملية ثانية فعلًا، احسبها. DELETE: مكررة، احذفها. ولا يُمسّ إلا ما ينتظر التأكيد. */
+async function decide(sb: Db, userId: string, req: Request): Promise<Response> {
+  const id = new URL(req.url).searchParams.get("id") ?? ""
+  if (!UUID.test(id)) return refuse("✗ رقم العملية غير صالح", "bad_id", 400)
+  const expenses = sb.from("expenses")
+  const change = req.method === "DELETE" ? expenses.delete() : expenses.update({ status: "confirmed" })
+  const { data, error } = await change.eq("id", id).eq("user_id", userId).eq("status", "pending_review").select("id")
+  if (error || !data) {
+    logProblem("DECIDE", error ?? "empty reply")
+    return refuse("⚠️ ما انحفظ قرارك، جرّب مرة تانية", "db_error", 500)
+  }
+  return data.length > 0 ? json({ ok: true }) : refuse("✗ ما لقيناها، يمكن انحلّت قبل", "not_found", 404)
 }
 
-async function sha256Hex(s: string): Promise<string> {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("")
+/** POST: رسالة بنك أو دفعة Apple Pay من الاختصار */
+async function record(sb: Db, userId: string, req: Request): Promise<Response> {
+  let body: Record<string, unknown> | null
+  try { body = await req.json() } catch { return refuse("⚠️ جسم الطلب غير صالح", "bad_body", 400) }
+  const rawText = typeof body?.rawText === "string" ? body.rawText : ""
+  const source = typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "ios_shortcut"
+  console.log(`[DIAG] src=${labelOf(source)} keys=${Object.keys(body ?? {}).map(labelOf)} len=${rawText.length} shape=${JSON.stringify(shapeOf(rawText))}`)
+
+  const problem = gateProblem(rawText)
+  if (problem) return problem
+
+  const text = normalize(rawText)
+  let answer: unknown
+  try { answer = await askModel(text, ANTHROPIC_KEY) } catch (e) {
+    const cause = e instanceof Error ? e.message : String(e)
+    if (cause === "invalid_json" || e instanceof SyntaxError) return refuse("⚠️ رد غير صالح من الموديل", "invalid_json", 502)
+    return refuse(`⚠️ خطأ بالمحرك (${cause})`, "api_error", 502)
+  }
+  const txn = readTransaction(answer, text)
+  if (!txn) return refuse("✗ مش معاملة", "not_transaction")
+  const save = txn.type === "income" ? saveIncome : saveExpense
+  return save(sb, { id: await messageId(SB_SERVICE, userId, rawText), userId, rawText, source }, txn)
 }
 
-const fmtHead = (amount: number, currency: string, merchant: string, category?: string) =>
-  `${amount.toFixed(2)} ${currency} — ${merchant}${category ? ` (${category})` : ""}`
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8" } })
+const ROUTES = new Map([["POST", record], ["GET", answerWidget], ["PATCH", decide], ["DELETE", decide]])
 
 Deno.serve(async (req) => {
-  if (req.method !== "POST") return json({ ok: false, message: "method not allowed" }, 405)
-
-  // ── مصادقة: توكن الجهاز من Authorization: Bearer أو x-safi-token ──
-  const auth = req.headers.get("authorization") ?? ""
-  const token = (auth.toLowerCase().startsWith("bearer ") ? auth.slice(7) : req.headers.get("x-safi-token") ?? "").trim()
-  if (!token) return json({ ok: false, message: "✗ توكن مفقود" }, 401)
+  const answer = ROUTES.get(req.method)
+  if (!answer) return json({ ok: false, message: "method not allowed" }, 405)
+  const token = readToken(req)
+  if (!token) return refuse("✗ توكن مفقود", "no_token", 401)
 
   const sb = createClient(SB_URL, SB_SERVICE, { auth: { persistSession: false } })
-  const tokenHash = await sha256Hex(token)
-  const { data: dt } = await sb
-    .from("device_tokens")
-    .select("id, user_id")
-    .eq("token_hash", tokenHash)
-    .is("revoked_at", null)
-    .maybeSingle()
-  if (!dt) return json({ ok: false, message: "✗ توكن غير صالح" }, 401)
-  const userId = dt.user_id
-  // fire-and-forget: آخر استخدام
-  sb.from("device_tokens").update({ last_used_at: new Date().toISOString() }).eq("id", dt.id).then(() => {})
-
-  // ── المدخلات ──
-  let body: any
-  try { body = await req.json() } catch { return json({ ok: false, message: "⚠️ جسم الطلب غير صالح" }, 400) }
-  const rawText: string = typeof body?.rawText === "string" ? body.rawText : ""
-  const source: string = typeof body?.source === "string" && body.source.trim() ? body.source.trim() : "ios_shortcut"
-  if (!rawText.trim()) return json({ ok: false, message: "✗ نص فارغ", reason: "empty" })
-  if (rawText.length > 1200) return json({ ok: false, message: "✗ نص طويل جدًا", reason: "too_long" })
-
-  // ── الأنبوب ──
-  const text = normalize(rawText)
-  if (!looksFinancial(text)) return json({ ok: false, message: "✗ مش معاملة", reason: "not_financial" })
-  if (isOtp(text)) return json({ ok: false, message: "✗ مش معاملة", reason: "otp" })
-
-  let parsed: any
-  try { parsed = await haikuParse(text) } catch (e) {
-    const msg = String((e as Error).message)
-    if (msg === "invalid_json") return json({ ok: false, message: "⚠️ رد غير صالح من الموديل", reason: "invalid_json" }, 502)
-    return json({ ok: false, message: `⚠️ خطأ بالمحرك (${msg})`, reason: "api_error" }, 502)
+  let userId: string | null
+  try { userId = await findUser(sb, token) } catch (e) {
+    logProblem("AUTH", e)
+    return refuse("⚠️ ما قدرنا نفحص التوكن، جرّب بعد شوي", "db_error", 500)
   }
-
-  const amount = typeof parsed?.amount === "number" ? parsed.amount : Number(parsed?.amount)
-  const currency = typeof parsed?.currency === "string" ? parsed.currency.trim().toUpperCase() : ""
-  if (parsed?.is_transaction !== true || !Number.isFinite(amount) || !(amount > 0) || !/^[A-Z]{3}$/.test(currency))
-    return json({ ok: false, message: "✗ مش معاملة", reason: "not_transaction" })
-
-  const rawConf = typeof parsed?.confidence === "number" ? parsed.confidence : Number(parsed?.confidence)
-  const confidence = Number.isFinite(rawConf) ? Math.min(Math.max(rawConf, 0), 1) : 0
-  const merchant = typeof parsed?.merchant === "string" && parsed.merchant.trim() ? parsed.merchant.trim() : "غير محدد"
-  const category = typeof parsed?.category === "string" && parsed.category.trim() ? parsed.category.trim() : "أخرى"
-  const type: "expense" | "income" = parsed?.type === "income" ? "income" : "expense"
-  const occurred = typeof parsed?.occurred_at === "string" && /^\d{4}-\d{2}-\d{2}/.test(parsed.occurred_at)
-    ? parsed.occurred_at.slice(0, 10) : new Date().toISOString().slice(0, 10)
-  const status = confidence >= CONFIDENCE_GATE ? "confirmed" : "pending_review"
-
-  // ── دخل → جدول income (بلا status؛ الدخل الوارد أبسط) ──
-  if (type === "income") {
-    const { error } = await sb.from("income").insert({
-      user_id: userId, amount, currency, description: merchant, date: occurred,
-    })
-    if (error) return json({ ok: false, message: "⚠️ فشل الحفظ", reason: "db_error", detail: error.message }, 500)
-    return json({ ok: true, message: `✓ سجلنالك دخل: ${fmtHead(amount, currency, merchant)}`, status: "confirmed", type })
-  }
-
-  // ── dedup: نفس المبلغ/العملة خلال 10 دقائق (SMS + إشعار تطبيق لنفس الخصم) ──
-  const since = new Date(Date.now() - 10 * 60_000).toISOString()
-  const { data: dup } = await sb.from("expenses").select("id").eq("user_id", userId)
-    .eq("amount", amount).eq("currency", currency).gte("created_at", since).limit(1)
-  if (dup && dup.length) return json({ ok: true, message: `↺ مكرّرة، تجاهلناها: ${fmtHead(amount, currency, merchant)}`, status: "deduped", type })
-
-  // ── مصروف → جدول expenses (نص عادي؛ الـtrigger يشفّر description/merchant) ──
-  const { error } = await sb.from("expenses").insert({
-    user_id: userId, amount, currency, description: merchant, category, merchant,
-    source, raw_sms: rawText.slice(0, 1000), confidence, status, date: occurred,
-  })
-  if (error) return json({ ok: false, message: "⚠️ فشل الحفظ", reason: "db_error", detail: error.message }, 500)
-
-  const head = fmtHead(amount, currency, merchant, category)
-  return json({
-    ok: true,
-    status,
-    type,
-    message: status === "confirmed"
-      ? `✓ سجلنالك: ${head}`
-      : `⏸ بحاجة تأكيد: ${head} · ثقة ${Math.round(confidence * 100)}%`,
-  })
+  if (!userId) return refuse("✗ توكن غير صالح", "bad_token", 401)
+  return answer(sb, userId, req)
 })
