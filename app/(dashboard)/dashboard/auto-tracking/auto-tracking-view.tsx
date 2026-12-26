@@ -47,7 +47,7 @@ export function AutoTrackingView({
   const s = ar ? {
     title: "التسجيل التلقائي",
     lead: "فعِّلها مرة… وانسَ التسجيل للأبد. يلتقط صافي إشعارات الخصم من بنكك عبر اختصار آيفون، فيسجّل كل مصروف ويصنّفه تلقائيًا.",
-    privacy: "خصوصيتك أولًا: الفلترة تتم على جهازك، والنص غير المالي لا يغادر التلفون إطلاقًا.",
+    privacy: "خصوصيتك أولًا: لا يصل إلى خادم صافي إلا ما يطابق الأتمتة التي تضبطها أنت. النص الذي يبدو معاملة مالية يحلّله الذكاء الاصطناعي (Claude)، وغيره يُرفض قبل التحليل ولا يُحفظ.",
     endpointLabel: "رابط الاستقبال (Endpoint)",
     genBtn: "أنشئ توكن جهاز جديد",
     generating: "جارٍ الإنشاء…",
@@ -75,7 +75,7 @@ export function AutoTrackingView({
   } : {
     title: "Auto-Tracking",
     lead: "Set it up once, never log an expense again. Safi picks up your bank's debit alerts via an iPhone Shortcut, then logs and categorizes every expense automatically.",
-    privacy: "Privacy first: filtering happens on your device — non-financial text never leaves your phone.",
+    privacy: "Privacy first: only what matches the automation you set up reaches Safi's server. Text that looks like a transaction is analyzed by AI (Claude); anything else is rejected before that and isn't stored.",
     endpointLabel: "Endpoint URL",
     genBtn: "Generate new device token",
     generating: "Generating…",
